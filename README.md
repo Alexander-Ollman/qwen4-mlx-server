@@ -1,5 +1,11 @@
 # qwen4-mlx-server
 
+> **Set this up with your coding agent — copy-paste this line:**
+>
+> ```
+> Clone https://github.com/Alexander-Ollman/qwen4-mlx-server, read its README, run ./install.sh to build and install the QwenKV menu bar app against my local oMLX server (respecting OMLX_BASE/OMLX_URL if mine differs from the defaults), verify the app is running and polling http://127.0.0.1:8084/health successfully, and tell me what to look for in the menu bar.
+> ```
+
 Serve **Qwen4-35B-A3B** on your Mac with [oMLX](https://github.com/jundot/omlx) (OpenAI-compatible API on `127.0.0.1:8084`), plus **QwenKV** — a tiny macOS menu bar app that shows live KV-cache / memory pressure across all your concurrent agent sessions (Pi, Codex, etc.), with one-click model load/unload and server start/stop.
 
 ```
