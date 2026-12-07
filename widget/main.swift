@@ -21,6 +21,11 @@ let BASE = configValue("base_path", "OMLX_BASE", NSHomeDirectory() + "/.local/sh
 let SETTINGS_PATH = BASE + "/settings.json"
 let RUNTIME_PY = BASE + "/runtime/bin/python"
 let SERVER_URL = configValue("server_url", "OMLX_URL", "http://127.0.0.1:8084")
+let localServerURL = URLComponents(string: SERVER_URL).flatMap { url -> URL? in
+    guard url.scheme == "http", let host = url.host, ["localhost", "127.0.0.1", "::1", "[::1]"].contains(host),
+          url.user == nil, url.password == nil, url.path.isEmpty, url.query == nil, url.fragment == nil else { return nil }
+    return url.url
+}
 let POLL_INTERVAL: TimeInterval = 5.0
 let CTX_PER_SESSION = configFromDisk?["context_per_session"] as? Int ?? 32_768 // settings.json sampling.max_context_window
 
@@ -47,12 +52,12 @@ func runProcess(_ path: String, _ args: [String], capture: Bool = false) -> Stri
     p.executableURL = URL(fileURLWithPath: path)
     p.arguments = args
     let pipe = capture ? Pipe() : nil
-    if capture { p.standardOutput = pipe; p.standardError = Pipe() }
+    if capture { p.standardOutput = pipe; p.standardError = pipe }
     do {
         try p.run()
-        p.waitUntilExit()
-        guard capture, let pipe else { return nil }
+        guard capture, let pipe else { p.waitUntilExit(); return nil }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
         return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
     } catch { return nil }
 }
@@ -61,8 +66,18 @@ extension String { var nilIfEmpty: String? { isEmpty ? nil : self } }
 
 // MARK: - App delegate
 
+final class LocalSessionDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var statusItem: NSStatusItem!
+    let adminSession = URLSession(configuration: .ephemeral, delegate: LocalSessionDelegate(), delegateQueue: nil)
+    var statsAvailable = false
     var pollTimer: Timer?
     var adminToken: String?
 
@@ -107,7 +122,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func poll() {
         // Server liveness via public health endpoint
-        guard let healthURL = URL(string: SERVER_URL + "/health") else { return }
+        guard let healthURL = localServerURL?.appendingPathComponent("health") else { return }
         var req = URLRequest(url: healthURL)
         req.timeoutInterval = 3
         URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
@@ -130,6 +145,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             fetchPublicStatus()
             fetchAdminStats()
         } else {
+            statsAvailable = false
             sessions = []
             liveContextTokens = 0
             updateTitle(serverUp: false)
@@ -137,7 +153,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func fetchPublicStatus() {
-        guard let url = URL(string: SERVER_URL + "/api/status") else { return }
+        guard let url = localServerURL?.appendingPathComponent("api/status") else { return }
         URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
             guard let self, let d = try? JSONSerialization.jsonObject(with: data ?? Data()) as? [String: Any] else { return }
             DispatchQueue.main.async {
@@ -150,31 +166,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func mintAdminToken() -> String? {
         if let t = adminToken { return t }
         let code = """
-        import json
+        import json, sys
         from itsdangerous import URLSafeTimedSerializer
-        key = json.load(open('\(SETTINGS_PATH)'))['auth']['secret_key']
+        with open(sys.argv[1]) as settings:
+            key = json.load(settings)['auth']['secret_key']
         print(URLSafeTimedSerializer(key).dumps({'admin': True, 'remember': True}))
         """
-        guard let token = runProcess(RUNTIME_PY, ["-c", code], capture: true)?.trimmingCharacters(in: .whitespacesAndNewlines),
+        guard let token = runProcess(RUNTIME_PY, ["-c", code, SETTINGS_PATH], capture: true)?.trimmingCharacters(in: .whitespacesAndNewlines),
               !token.isEmpty else { return nil }
         adminToken = token
         return token
     }
 
     func fetchAdminStats() {
-        guard let token = mintAdminToken(), let url = URL(string: SERVER_URL + "/admin/api/stats") else { return }
+        guard let url = localServerURL?.appendingPathComponent("admin/api/stats"), let token = mintAdminToken() else {
+            showStatsUnavailable()
+            return
+        }
         var req = URLRequest(url: url)
         req.timeoutInterval = 4
         req.setValue("omlx_admin_session=\(token)", forHTTPHeaderField: "Cookie")
-        URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
+        adminSession.dataTask(with: req) { [weak self] data, resp, _ in
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             DispatchQueue.main.async {
                 guard let self else { return }
-                if code == 401 { self.adminToken = nil; return } // re-mint next poll
+                if code == 401 { self.adminToken = nil }
                 guard code == 200,
                       let d = try? JSONSerialization.jsonObject(with: data ?? Data()) as? [String: Any],
                       let am = d["active_models"] as? [String: Any],
-                      let mp = am["memory_pressure"] as? [String: Any] else { return }
+                      let mp = am["memory_pressure"] as? [String: Any] else {
+                    self.showStatsUnavailable()
+                    return
+                }
+                self.statsAvailable = true
                 self.pressureCurrent = mp["current_bytes"] as? Double ?? 0
                 self.pressureSoft = mp["soft_bytes"] as? Double ?? 0
                 self.pressureHard = mp["hard_bytes"] as? Double ?? 0
@@ -185,6 +209,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.rebuildMenu(serverUp: true, forcerRefresh: false)
             }
         }.resume()
+    }
+
+    func showStatsUnavailable() {
+        statsAvailable = false
+        statusItem.button?.title = "Q4 Stats unavailable"
+        statusItem.button?.contentTintColor = .systemOrange
+        rebuildMenu(serverUp: true, forcerRefresh: false)
     }
 
     func parseSessions(_ models: [[String: Any]]) {
@@ -250,7 +281,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func refreshNow() { poll() }
 
     @objc func openDashboard() {
-        NSWorkspace.shared.open(URL(string: SERVER_URL + "/admin")!)
+        if let url = localServerURL?.appendingPathComponent("admin") { NSWorkspace.shared.open(url) }
     }
 
     @objc func toggleLaunchAtLogin() {
@@ -273,40 +304,70 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func toggleModel() {
         let path = modelLoaded ? "/v1/models/\(modelId)/unload" : "/v1/models/\(modelId)/load"
-        guard let url = URL(string: SERVER_URL + path) else { return }
+        guard let url = localServerURL?.appendingPathComponent(path) else { return }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.timeoutInterval = 120
-        URLSession.shared.dataTask(with: req) { [weak self] _, _, _ in
-            DispatchQueue.main.async { self?.poll() }
+        URLSession.shared.dataTask(with: req) { [weak self] _, response, error in
+            DispatchQueue.main.async {
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                if !(200..<300).contains(status) {
+                    self?.showControlError(error?.localizedDescription ?? "oMLX returned HTTP \(status).")
+                }
+                self?.poll()
+            }
         }.resume()
     }
 
+    var canStopManagedServer: Bool {
+        guard let url = localServerURL, url.host == "127.0.0.1" else { return false }
+        return FileManager.default.fileExists(atPath: BASE + "/server-\(url.port ?? 80).pid")
+    }
+
     @objc func stopServer() {
-        // Find listening PID, SIGTERM it
-        if let pidStr = runProcess("/usr/sbin/lsof", ["-ti", "tcp:8084", "-sTCP:LISTEN"], capture: true),
-           let first = pidStr.split(separator: "\n").first.flatMap({ Int($0) }),
-           let pid = Int32(exactly: first) {
-            kill(pid, SIGTERM)
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
-            self?.rebuildMenu(serverUp: false, forcerRefresh: false)
-            self?.poll()
-        }
+        guard canStopManagedServer else { return }
+        let output = runProcess(RUNTIME_PY, [BASE + "/serve.py", "--url", SERVER_URL, "--stop"], capture: true)
+        if let output { showControlError(output) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.poll() }
     }
 
     @objc func startServer() {
-        guard !startInFlight else { return }
+        guard !startInFlight, localServerURL?.host == "127.0.0.1" else { return }
         startInFlight = true
         rebuildMenu(serverUp: serverUp, forcerRefresh: false)
-        DispatchQueue.global().async { [weak self] in
-            let cmd = "cd '\(BASE)' && nohup runtime/bin/python serve.py >> logs/server.log 2>&1 & disown"
-            runProcess("/bin/sh", ["-c", cmd])
-            DispatchQueue.main.async {
-                self?.startInFlight = false
-                self?.poll()
+        do {
+            let logs = URL(fileURLWithPath: BASE).appendingPathComponent("logs")
+            try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+            let logfile = logs.appendingPathComponent("server.log")
+            if !FileManager.default.fileExists(atPath: logfile.path) {
+                FileManager.default.createFile(atPath: logfile.path, contents: nil)
             }
+            let log = try FileHandle(forWritingTo: logfile)
+            try log.seekToEnd()
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/nohup")
+            process.arguments = [RUNTIME_PY, BASE + "/serve.py", "--url", SERVER_URL]
+            process.standardInput = FileHandle.nullDevice
+            process.standardOutput = log
+            process.standardError = log
+            process.terminationHandler = { [weak self] process in
+                if process.terminationStatus != 0 && !(process.terminationReason == .uncaughtSignal && process.terminationStatus == SIGTERM) {
+                    DispatchQueue.main.async { self?.showControlError("See " + logfile.path) }
+                }
+            }
+            try process.run()
+        } catch {
+            showControlError(error.localizedDescription)
         }
+        startInFlight = false
+        poll()
+    }
+
+    func showControlError(_ message: String) {
+        let alert = NSAlert()
+        alert.messageText = "oMLX control failed"
+        alert.informativeText = message
+        alert.runModal()
     }
 
     func item(_ title: String, _ action: Selector?, enabled: Bool = true) -> NSMenuItem {
@@ -339,12 +400,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         head.isEnabled = false
         menu.addItem(head)
 
-        let line1 = NSMenuItem(title: "Footprint \(gbString(pressureCurrent))  ·  soft \(gbString(pressureSoft))  ·  hard \(gbString(pressureHard))", action: nil, keyEquivalent: "")
+        let line1 = NSMenuItem(title: statsAvailable ? "Footprint \(gbString(pressureCurrent))  ·  soft \(gbString(pressureSoft))  ·  hard \(gbString(pressureHard))" : "Authenticated memory stats unavailable", action: nil, keyEquivalent: "")
         line1.isEnabled = false
         menu.addItem(line1)
 
         let ctxLine = "Live context: \(tokString(liveContextTokens)) tok across \(sessions.count) session\(sessions.count == 1 ? "" : "s")"
-        let ctxItem = NSMenuItem(title: ctxLine, action: nil, keyEquivalent: "")
+        let ctxItem = NSMenuItem(title: statsAvailable ? ctxLine : "Live context unavailable", action: nil, keyEquivalent: "")
         ctxItem.isEnabled = false
         menu.addItem(ctxItem)
 
@@ -356,7 +417,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             headroomLine += "  (calibrating tok estimate…)"
         }
-        let hrItem = NSMenuItem(title: headroomLine, action: nil, keyEquivalent: "")
+        let hrItem = NSMenuItem(title: statsAvailable ? headroomLine : "Headroom unavailable", action: nil, keyEquivalent: "")
         hrItem.isEnabled = false
         menu.addItem(hrItem)
 
@@ -364,7 +425,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         effItem.isEnabled = false
         menu.addItem(effItem)
 
-        if !sessions.isEmpty {
+        if statsAvailable && !sessions.isEmpty {
             menu.addItem(.separator())
             for s in sessions.sorted(by: { ($0.prompt + $0.gen) > ($1.prompt + $1.gen) }) {
                 let gen = s.gen > 0 ? " + \(tokString(s.gen)) gen" : ""
@@ -378,7 +439,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(.separator())
         let modelLabel = modelLoaded ? "Unload Model (free KV + weights)" : "Load Model"
         menu.addItem(item("\(modelLabel)  [\(modelId.isEmpty ? "…" : String(modelId.prefix(12)))…]", #selector(toggleModel)))
-        menu.addItem(item("Stop Server (kill omlx)", #selector(stopServer)))
+        menu.addItem(item("Stop Managed Server", #selector(stopServer), enabled: canStopManagedServer))
         menu.addItem(.separator())
         let login = item("Launch at Login", #selector(toggleLaunchAtLogin))
         login.state = launchAtLoginEnabled ? .on : .off

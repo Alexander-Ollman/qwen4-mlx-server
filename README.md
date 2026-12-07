@@ -1,96 +1,38 @@
-# qwen4-mlx-server
+# Qwen4 on Apple silicon
 
-> **Set this up with your coding agent — copy-paste this line:**
->
-> ```
-> Clone https://github.com/Alexander-Ollman/qwen4-mlx-server, read its README, run ./install.sh to build and install the QwenKV menu bar app against my local oMLX server (respecting OMLX_BASE/OMLX_URL if mine differs from the defaults), verify the app is running and polling http://127.0.0.1:8084/health successfully, and tell me what to look for in the menu bar.
-> ```
-
-Serve **Qwen4-35B-A3B** on your Mac with [oMLX](https://github.com/jundot/omlx) (OpenAI-compatible API on `127.0.0.1:8084`), plus **QwenKV** — a tiny macOS menu bar app that shows live KV-cache / memory pressure across all your concurrent agent sessions (Pi, Codex, etc.), with one-click model load/unload and server start/stop.
-
-```
-Q4 ▰▰▰▱▱▱▱▱ 37%        ← menu bar: footprint vs soft watermark, green/amber/red
-```
-
-Clicking it shows:
-
-- **Footprint / soft / hard watermarks** — the exact thresholds oMLX's memory
-  enforcer uses (soft ⇒ KV eviction, hard ⇒ request aborts)
-- **Live context: 123K tok across 2 sessions** — cumulative KV usage right now
-- **Headroom: ~61 GB ≈ 1.2M tok (~37 × 32K sessions)** — calibrated by watching
-  how the footprint moves as sessions generate; the learned bytes/token estimate
-  persists across restarts
-- **Per-session breakdown** — request id, prompt + generated tokens, tok/s
-- **Unload Model / Load Model** (public API, keeps the server up)
-- **Stop Server / Start Server** (SIGTERM / relaunch `serve.py` detached)
-- **Launch at Login** (off by default)
+Serve Qwen4-35B-A3B through oMLX and watch memory usage across Pi, Orca, and other coding agents from the QwenKV menu bar app. The gauge shows the total server footprint against oMLX’s memory limits. The menu shows context and generation speed for active requests, queued prompts, and estimated headroom.
 
 ## Install
 
-Prerequisites: macOS with Xcode Command Line Tools, and an oMLX server already
-serving on `127.0.0.1:8084` with its data dir at `~/.local/share/qwen4-omlx`.
+Use an Apple silicon Mac running macOS 15 or later with Xcode Command Line Tools. Run `xcode-select --install` if those tools are missing. The checkpoint takes 35.2 GB on disk. Allow additional space for the runtime, the 8 GB prefix cache and the model’s SSD offload files. Available memory determines the usable context on your Mac.
 
-```bash
+```sh
 git clone https://github.com/Alexander-Ollman/qwen4-mlx-server
 cd qwen4-mlx-server
 ./install.sh
 ```
 
-Overrides:
+After cloning, you can also double-click `Install.command` in Finder.
 
-```bash
-OMLX_BASE=/path/to/omlx/data OMLX_URL=http://127.0.0.1:8084 ./install.sh
+On a fresh Mac, the installer sets up Python 3.12 and the [oMLX 0.8.5 release wheel](https://github.com/jundot/omlx/releases/tag/v0.8.5) under `~/.local/share/qwen4-omlx`. The MLX grammar path uses oMLX’s PyTorch compatibility stub. The installer reuses `uv` if available and otherwise downloads a verified copy. It downloads the [pinned MLX checkpoint](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp/tree/1818a053e7a73515b84be7661dd628c4db7e375f), checks the files against the bundled SHA-256 manifest, and configures oMLX to run the checkpoint's tokenizer code. Rerun the same command to resume an interrupted download. If you already have the pinned checkpoint, place its files in `~/.local/share/qwen4-omlx/models/Qwen4-35B-A3B-oQ4e-mtp` before running the installer so it can verify and reuse them. The server uses the model and cache settings from the [serving guide](https://alexander-ollman.github.io/qwen4-on-apple-silicon/).
+
+When the model and memory stats are ready, the installer builds and opens QwenKV. Look for **Q4** in the menu bar. Point your coding agent at `http://127.0.0.1:8084/v1` and select `Qwen4-35B-A3B-oQ4e-mtp`.
+
+## Existing servers and alternate ports
+
+```sh
+OMLX_BASE=/path/to/omlx/data OMLX_URL=http://127.0.0.1:8085 ./install.sh
 ```
 
-Remove with `./uninstall.sh`.
+Use `--widget-only` for a running headless oMLX server whose data directory contains `settings.json` and `runtime/bin/python` with `itsdangerous`. The widget authenticates to `/admin/api/stats` with a session signed locally using the oMLX settings file. It keeps the session in memory and uses loopback URLs.
 
-The installer builds `widget/main.swift` (single-file Swift/AppKit, no
-dependencies, no SwiftBar), ad-hoc signs it into `~/Applications/QwenKV.app`,
-and writes `~/Library/Application Support/QwenKV/config.json`.
+Use `--server-only` to set up and start the server without installing QwenKV. Existing oMLX settings files are preserved. Logs for the bundled launcher are at `$OMLX_BASE/logs/server.log` if you have set `OMLX_BASE`, or under the default data directory. The menu bar can start and stop servers launched by the bundled launcher. The model load and unload controls use the oMLX API. Unloading a model ends that model’s active requests.
 
-## Serving the model
+The headroom estimate uses observed footprint and context changes. Launch at Login is optional in the QwenKV menu. Disable it before running `./uninstall.sh` to remove the widget and its config. The runtime and checkpoint stay in the data directory.
 
-`server/serve.py` is the launcher used on the dev machine: it waits for the
-pinned Qwen4 snapshot and the oMLX runtime to finish downloading, then execs
+To stop the bundled server from Terminal, run the following with the same base directory and port you installed with.
 
-```
-omlx serve --base-path <data dir> --model-dir <data dir>/models \
-           --host 127.0.0.1 --port 8084 --headless \
-           --paged-ssd-cache-max-size 8GB
-```
-
-It is model-specific (checks shard sizes of the Qwen4-35B-A3B-oQ4e-mtp
-snapshot); adapt `ROOT`, `MODEL`, and `SHARD_SIZES` for other setups, or just
-run `omlx serve` yourself — the widget only needs a reachable `/health`.
-
-## How the widget authenticates
-
-oMLX's rich stats (`/admin/api/stats`, which include the `memory_pressure`
-block) require admin auth. Rather than storing a password, the app mints its
-own admin session token at runtime: oMLX admin sessions are `itsdangerous`
-signed tokens keyed by `auth.secret_key` in the server's `settings.json`, which
-is only readable by the local user. The app shells out to the oMLX runtime
-python to sign a token, keeps it in memory (30-day validity), and re-mints on
-401. Nothing secret is written to disk by the app. Everything else
-(`/health`, `/api/status`, model load/unload) is public on loopback.
-
-This design assumes a **loopback-only** oMLX server trusted to its local users.
-
-## Notes
-
-- Qwen4 is a hybrid-attention MoE: only every 4th layer is full attention
-  (KV grows per token); the rest are linear attention (fixed state per
-  session). That makes "cumulative tokens left across sessions" a good single
-  gauge — footprint scales ~linearly with total context tokens.
-- The headroom token estimate calibrates itself after the widget observes
-  ≥30K tokens of context growth; until then it shows GB only.
-- Poll interval is 5 s (`POLL_INTERVAL` in `widget/main.swift`).
-
-## Layout
-
-```
-install.sh / uninstall.sh   build + install / remove the menu bar app
-widget/main.swift           the app (AppKit NSStatusItem, single file)
-widget/Info.plist           LSUIElement bundle metadata
-server/serve.py             oMLX launcher for the Qwen4 snapshot
+```sh
+cd ~/.local/share/qwen4-omlx
+runtime/bin/python serve.py --stop --url http://127.0.0.1:8084
 ```
